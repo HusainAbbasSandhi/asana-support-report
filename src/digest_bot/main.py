@@ -6,12 +6,17 @@ import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import requests
 
-from digest_bot.asana_client import AsanaError, fetch_open_tasks, fetch_stories
+from digest_bot.asana_client import (
+    AsanaError,
+    fetch_open_tasks,
+    fetch_stories,
+    fetch_user_email,
+)
 from digest_bot.config import load_config
 from digest_bot.digest import (
     PROJECTS,
@@ -24,7 +29,7 @@ from digest_bot.digest import (
 )
 from digest_bot.metrics import daily_report, stalled_report, support_pending
 from digest_bot.models import comments_from_stories, from_asana, raised_by
-from digest_bot.slack_client import SlackError, post_message
+from digest_bot.slack_client import SlackError, lookup_user_id, post_message
 
 REPORTS = ("daily", "stalled", "support")
 STORY_WORKERS = 6  # parallel comment fetches; well under Asana's concurrency limits
@@ -61,6 +66,33 @@ def _post(channel: str, payload: dict, token: str, config: dict | None = None, r
     return ts
 
 
+def slack_ids_for(tasks: list, extra_gids, asana_token: str, slack_token: str | None, session=None,
+                  email_of=fetch_user_email, lookup=lookup_user_id) -> dict[str, str]:
+    """Asana gid -> Slack user id for everyone the report names (assignees, raisers, tagged agents), so they
+    can be @-mentioned. Matched by email. Anyone not found keeps their plain name; a lookup never fails the run."""
+    if not slack_token:
+        return {}
+    emails: dict[str, str | None] = {}
+    for t in tasks:
+        if t.assignee_gid and t.assignee_email:
+            emails[t.assignee_gid] = t.assignee_email.lower()
+    gids = {g for t in tasks for g in (t.assignee_gid, t.created_by_gid) if g} | {g for g in extra_gids if g}
+    out: dict[str, str] = {}
+    by_email: dict[str, str | None] = {}
+    for g in sorted(gids):
+        if g not in emails:
+            try:
+                emails[g] = email_of(g, asana_token, session=session)
+            except AsanaError:
+                emails[g] = None
+        e = emails[g]
+        if e and e not in by_email:
+            by_email[e] = lookup(e, slack_token, session=session)
+        if e and by_email.get(e):
+            out[g] = by_email[e]
+    return out
+
+
 def _channel(config: dict, now: datetime, test: bool, report: str = "daily") -> str:
     """test_channel for test runs, and for every run before slack.test_until (an IST date).
     The support report goes to the support team's own channel; the others to #tech-cs-issues."""
@@ -84,7 +116,7 @@ def run(report: str = "daily", dry_run: bool = False, config_path: str = "config
         return 2
 
     config = load_config(config_path)
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     team = config["asana"].get("support_team") or {}
     session = requests.Session()  # one connection pool for every Asana call
     try:
@@ -102,17 +134,19 @@ def run(report: str = "daily", dry_run: bool = False, config_path: str = "config
             ignored = config["asana"].get("ignore_commenters") or {}
             comments = {t.gid: [c for c in comments_from_stories(s) if c.author_gid not in ignored]
                         for t, s in zip(tasks, stories)}
+        # Support-team accounts can be tagged in the support report, so they are looked up too.
+        ids = slack_ids_for(tasks, team.keys() if report == "support" else (), asana_token, slack_token, session)
         split = {key: [t for t in tasks if project_of[t.gid] == key] for key, _, _ in PROJECTS}
         if report == "stalled":
             payload = build_stalled({k: stalled_report(ts, comments, team, now) for k, ts in split.items()},
-                                    config, now)
+                                    config, now, ids)
         elif report == "support":
             # Nothing waiting -> a thank-you message instead of the table (Husain, 18 Nov).
             payload = build_support_pending({k: support_pending(ts, comments, team, now) for k, ts in split.items()},
-                                            config, now)
+                                            config, now, ids)
         else:
             payload = build_daily({k: daily_report(ts, comments, team, now) for k, ts in split.items()},
-                                  config, now)
+                                  config, now, ids)
         if dry_run:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0

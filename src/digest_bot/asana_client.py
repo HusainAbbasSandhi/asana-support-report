@@ -59,3 +59,12 @@ def fetch_stories(task_gid: str, token: str, session: requests.Session | None = 
                   sleep=time.sleep) -> list[dict]:
     params = {"opt_fields": STORY_OPT_FIELDS, "limit": 100}
     return _paged(f"{BASE}/tasks/{task_gid}/stories", params, token, session, sleep)
+
+
+def fetch_user_email(user_gid: str, token: str, session: requests.Session | None = None,
+                     sleep=time.sleep) -> str | None:
+    """The Asana user's email (used to find their Slack account). None if Asana has none."""
+    session = session or requests.Session()
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    body = _get(session, f"{BASE}/users/{user_gid}", {"opt_fields": "email"}, headers, sleep)
+    return ((body.get("data") or {}).get("email") or "").strip().lower() or None

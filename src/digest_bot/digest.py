@@ -67,6 +67,28 @@ def _person(name: str | None) -> str:
     return name
 
 
+def _people_cell(people: list[tuple[str | None, str]], slack_ids: dict[str, str]) -> dict:
+    """@-mention each person who has a Slack account (gid -> Slack id), plain name otherwise.
+    `people` is [(asana gid, display name)]."""
+    people = [(g, n) for g, n in people if n]
+    if not any(g in slack_ids for g, _ in people):
+        return _cell(", ".join(n for _, n in people))
+    els: list[dict] = []
+    for g, n in people:
+        if els:
+            els.append({"type": "text", "text": ", "})
+        els.append({"type": "user", "user_id": slack_ids[g]} if g in slack_ids else {"type": "text", "text": n})
+    return {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": els}]}
+
+
+def _raised_cell(task: Task, team: dict, slack_ids: dict[str, str]) -> dict:
+    return _people_cell([(task.created_by_gid, team.get(task.created_by_gid, BLANK))], slack_ids)
+
+
+def _assignee_cell(task: Task, slack_ids: dict[str, str]) -> dict:
+    return _people_cell([(task.assignee_gid, _person(task.assignee_name))], slack_ids)
+
+
 def _table(header: list[str], rows: list[list[dict]], settings: list[dict]) -> dict:
     return {"type": "table", "column_settings": settings,
             "rows": [[_cell(h) for h in header], *rows[:TABLE_ROWS_MAX]]}
@@ -95,7 +117,7 @@ WRAP = {"is_wrapped": True}
 
 
 def _daily_section(key: str, emoji: str, label: str, report: DailyReport, config: dict,
-                   now: datetime) -> list[dict]:
+                   now: datetime, slack_ids: dict[str, str]) -> list[dict]:
     team = config["asana"].get("support_team") or {}
     metrics = [(name, str(getattr(report, attr))) for name, attr in TABLE_ROWS]
     metrics.append((NO_REPLY_LABEL, str(len(report.no_reply))))
@@ -116,8 +138,8 @@ def _daily_section(key: str, emoji: str, label: str, report: DailyReport, config
                            f"_Requests with a due date are not included_"))
     if report.no_reply:
         tasks = sorted(report.no_reply, key=lambda t: t.created_at)  # longest wait first
-        rows = [[_cell(str(i)), _link_cell(t), _cell(team.get(t.created_by_gid, "—")),
-                 _cell(_person(t.assignee_name)), _cell(_days(max(0, (now - t.created_at).days)))]
+        rows = [[_cell(str(i)), _link_cell(t), _raised_cell(t, team, slack_ids),
+                 _assignee_cell(t, slack_ids), _cell(_days(max(0, (now - t.created_at).days)))]
                 for i, t in enumerate(tasks, 1)]
         blocks.append(_table(["#", "Request", "Raised by", "Assigned to", "Waiting since raised"],
                              rows, [RIGHT, WRAP, WRAP, WRAP, RIGHT]))
@@ -128,17 +150,21 @@ def _daily_section(key: str, emoji: str, label: str, report: DailyReport, config
     return blocks
 
 
-def build_daily(reports: dict[str, DailyReport], config: dict, now: datetime) -> dict:
+def build_daily(reports: dict[str, DailyReport], config: dict, now: datetime,
+                slack_ids: dict[str, str] | None = None) -> dict:
     """One message, one section per project in PROJECTS."""
     mentions = " ".join(f"<@{u}>" for u in config["slack"]["mention_user_ids"])
     header = f"🛠️ Tech Requests — Daily Digest · {_date(now, config)}"
     blocks = [_section(f"*{header}*\ncc {mentions}\n_Open requests raised by the support team_")]
     for key, emoji, label in PROJECTS:
-        blocks += _daily_section(key, emoji, label, reports.get(key) or DailyReport(0, 0, 0), config, now)
+        blocks += _daily_section(key, emoji, label, reports.get(key) or DailyReport(0, 0, 0), config, now,
+                                  slack_ids or {})
     return {"text": f"{header} — cc {mentions}", "blocks": blocks[:50]}
 
 
-def build_stalled(items: dict[str, list[tuple[Task, Comment | None]]], config: dict, now: datetime) -> dict:
+def build_stalled(items: dict[str, list[tuple[Task, Comment | None]]], config: dict, now: datetime,
+                  slack_ids: dict[str, str] | None = None) -> dict:
+    slack_ids = slack_ids or {}
     team = config["asana"].get("support_team") or {}
     header = f"⏰ Stalled conversations · {_date(now, config)}"
     blocks = [_section(f"*{header}*\n_Open support requests where Prod &amp; Tech have not replied for 24h+, or not at all "
@@ -152,8 +178,8 @@ def build_stalled(items: dict[str, list[tuple[Task, Comment | None]]], config: d
         else:
             since = f"{_days(max(1, (now - last.created_at).days))} ago"
             by = _person(last.author_name) if last.author_name else "—"
-        return [_cell(str(i)), _link_cell(task), _cell(team.get(task.created_by_gid, "—")),
-                _cell(_person(task.assignee_name)), _cell(since), _cell(by)]
+        return [_cell(str(i)), _link_cell(task), _raised_cell(task, team, slack_ids),
+                _assignee_cell(task, slack_ids), _cell(since), _cell(by)]
 
     for key, emoji, label in PROJECTS:
         its = _ordered(items.get(key) or [], lambda it: it[0])
@@ -193,11 +219,12 @@ def build_support_praise(config: dict, now: datetime) -> dict:
 
 
 def build_support_pending(items: dict[str, list[tuple[Task, Comment, list[str]]]], config: dict,
-                          now: datetime) -> dict:
+                          now: datetime, slack_ids: dict[str, str] | None = None) -> dict:
     """Prod & Tech tagged a support agent who has not replied for 3h+. Goes to the support team's own channel.
     When nothing is waiting anywhere, the message is a thank-you instead (build_support_praise)."""
     if not any(items.values()):
         return build_support_praise(config, now)
+    slack_ids = slack_ids or {}
     team = config["asana"].get("support_team") or {}
     header = f"📣 Support reply pending · {_date(now, config)}"
     blocks = [_section(f"*{header}*\n_Open requests where Prod &amp; Tech tagged a support agent who has not "
@@ -206,7 +233,8 @@ def build_support_pending(items: dict[str, list[tuple[Task, Comment, list[str]]]
         its = items.get(key) or []
         blocks += [{"type": "divider"}, _section(f"*{emoji} {label.upper()} — {len(its)} waiting on support*")]
         if its:
-            rows = [[_cell(str(i)), _link_cell(t), _cell(", ".join(tagged)), _cell(team.get(t.created_by_gid, "—")),
+            rows = [[_cell(str(i)), _link_cell(t), _people_cell(_tagged(ask, tagged, team), slack_ids),
+                     _raised_cell(t, team, slack_ids),
                      _cell(_person(ask.author_name) if ask.author_name else "—"), _cell(_ago(now, ask.created_at))]
                     for i, (t, ask, tagged) in enumerate(its, 1)]
             blocks.append(_table(["#", "Request", "Tagged (needs to reply)", "Raised by", "Tagged by",
@@ -218,10 +246,23 @@ def build_support_pending(items: dict[str, list[tuple[Task, Comment, list[str]]]
     return {"text": header, "blocks": blocks[:50]}
 
 
+def _tagged(ask: Comment, names: list[str], team: dict) -> list[tuple[str | None, str]]:
+    """One (gid, name) per tagged agent, in `names` order; the gid is the account that was tagged."""
+    gid_of: dict[str, str] = {}
+    for g in ask.mentions:
+        if g in team:
+            gid_of.setdefault(team[g], g)
+    return [(gid_of.get(n), n) for n in names]
+
+
+def _el_text(el: dict) -> str:
+    return el.get("text") or (f"@{el['user_id']}" if el.get("type") == "user" else "")
+
+
 def _cell_text(cell: dict) -> str:
     if cell["type"] == "raw_text":
         return cell["text"]
-    return "".join(el.get("text", "") for sec in cell.get("elements", []) for el in sec.get("elements", []))
+    return "".join(_el_text(el) for sec in cell.get("elements", []) for el in sec.get("elements", []))
 
 
 def _pad(row: list[str], widths: list[int]) -> str:
@@ -293,4 +334,6 @@ def payload_problems(payload: dict) -> list[str]:
                         for el in sec["elements"]:
                             if el.get("type") == "link" and not str(el.get("url", "")).startswith("http"):
                                 out.append(f"block {i} row {r} col {c}: bad link url")
+                            if el.get("type") == "user" and not re.fullmatch(r"[UW][A-Z0-9]+", str(el.get("user_id"))):
+                                out.append(f"block {i} row {r} col {c}: bad user id")
     return out

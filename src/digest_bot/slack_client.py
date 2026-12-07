@@ -50,3 +50,19 @@ def post_message(channel: str, payload: dict, token: str, session=None, sleep=ti
         detail = "; ".join((data.get("response_metadata") or {}).get("messages") or [])
         raise SlackError(f"Slack API error: {code}", code=code, detail=detail)
     return data.get("ts", "")
+
+
+LOOKUP_URL = "https://slack.com/api/users.lookupByEmail"
+
+
+def lookup_user_id(email: str, token: str, session=None) -> str | None:
+    """Slack user id for an email, or None (not in the workspace, or the lookup failed).
+    Never raises: a missing @-mention falls back to the plain name."""
+    session = session or requests.Session()
+    try:
+        resp = session.get(LOOKUP_URL, params={"email": email}, timeout=TIMEOUT,
+                           headers={"Authorization": f"Bearer {token}"})
+        data = resp.json() if resp.status_code == 200 else {}
+    except (requests.RequestException, ValueError):
+        return None
+    return ((data.get("user") or {}).get("id") or None) if data.get("ok") else None
