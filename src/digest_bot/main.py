@@ -90,6 +90,7 @@ def slack_ids_for(tasks: list, extra_gids, asana_token: str, slack_token: str | 
             by_email[e] = lookup(e, slack_token, session=session)
         if e and by_email.get(e):
             out[g] = by_email[e]
+    print(f"Slack mentions: {len(out)} of {len(gids)} people matched", file=sys.stderr)
     return out
 
 

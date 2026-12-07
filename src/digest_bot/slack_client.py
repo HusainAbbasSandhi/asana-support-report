@@ -1,6 +1,7 @@
 """Post a message to Slack via chat.postMessage."""
 from __future__ import annotations
 
+import sys
 import time
 
 import requests
@@ -62,7 +63,12 @@ def lookup_user_id(email: str, token: str, session=None) -> str | None:
     try:
         resp = session.get(LOOKUP_URL, params={"email": email}, timeout=TIMEOUT,
                            headers={"Authorization": f"Bearer {token}"})
-        data = resp.json() if resp.status_code == 200 else {}
-    except (requests.RequestException, ValueError):
-        return None
-    return ((data.get("user") or {}).get("id") or None) if data.get("ok") else None
+        data = resp.json() if resp.status_code == 200 else {"error": f"HTTP {resp.status_code}"}
+    except (requests.RequestException, ValueError) as exc:
+        data = {"error": exc.__class__.__name__}
+    if data.get("ok"):
+        return (data.get("user") or {}).get("id") or None
+    # Logged so a broken lookup (e.g. missing_scope) shows in the run log. The email itself is not logged.
+    needed = (data.get("needed") and f" (needs {data['needed']})") or ""
+    print(f"warning: Slack users.lookupByEmail: {data.get('error', 'unknown')}{needed}", file=sys.stderr)
+    return None
